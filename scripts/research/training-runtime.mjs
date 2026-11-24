@@ -16,7 +16,7 @@ export class TrainingRuntime{
   const status=this.status(),requested=Number(server.training_request??0)>this.control.request;
   const automatic=!!server.training_enabled;
   const every=Math.max(10,Number(this.config.trainingEveryGames)||100);
-  const interrupted=['loading','training','validating'].includes(status.state);
+  const interrupted=['loading','training','validating','evaluating'].includes(status.state);
   const due=count>=(status.rules===this.rules?status.completedGames??0:0)+every;
   if(!requested&&!(automatic&&(due||interrupted)))return;
   this.control.request=Number(server.training_request??0);

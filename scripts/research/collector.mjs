@@ -1,3 +1,4 @@
+import {balancedPair,League} from './league.mjs';
 import {snapshot} from './snapshot.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync,readFileSync,chmodSync,existsSync,writeFileSync,unlinkSync} from 'node:fs';
@@ -37,11 +38,11 @@ export function persist(db,lane,state,record){
   db.exec('COMMIT');
  }catch(e){db.exec('ROLLBACK');throw e;}
 }
-export function newGame(db,lane){
- const pool=CARDS.map(c=>c.id),i=randomInt(pool.length),white=pool.splice(i,1)[0],black=pool[randomInt(pool.length)];
+export function newGame(db,lane,models={w:null,b:null}){
+ const [white,black]=balancedPair(db,rulesHash);
  const game=createGame(white,black,'all',true);
- const state={id:randomUUID(),white,black,started:Date.now(),seq:0,status:game.result?'finished':'running',game,rules:rulesHash,policy:POLICY_VERSION};
- persist(db,lane,state,{schema:1,type:'start',gameId:state.id,seq:0,at:Date.now(),rules:rulesHash,policy:POLICY_VERSION,settings:{difficulty:'hard',information:'private',maxActions:MAX_RESEARCH_ACTIONS,repeatLimit:null,adjudication:"action-limit-v1"},initialCards:{w:white,b:black},referee:game});
+ const state={models,sampling:"balanced-ordered-pairs-v1",id:randomUUID(),white,black,started:Date.now(),seq:0,status:game.result?'finished':'running',game,rules:rulesHash,policy:POLICY_VERSION};
+ persist(db,lane,state,{schema:1,type:'start',gameId:state.id,seq:0,at:Date.now(),rules:rulesHash,policy:POLICY_VERSION,settings:{models,sampling:state.sampling,difficulty:'hard',information:'private',maxActions:MAX_RESEARCH_ACTIONS,repeatLimit:null,adjudication:"action-limit-v1"},initialCards:{w:white,b:black},referee:game});
  return state;
 }
 // Research-only termination; ordinary matches retain their original rules.
@@ -89,7 +90,7 @@ export async function main(){
  const training=new TrainingRuntime(home,config,rulesHash);
  const lanes=Math.max(1,Math.min(8,Math.floor(Number(config.lanes)||4)));
  const pool=new SearchPool(lanes),pending=new Set();
- let modelId=null,network=null;
+ const league=new League(home,rulesHash);
  let stopping=false,enabled=false,lastHeartbeat=0,lane=0,syncPromise=null;
  process.on('SIGTERM',()=>{stopping=true;});process.on('SIGINT',()=>{stopping=true;});
  const request=async(path,body)=>{
@@ -112,13 +113,13 @@ export async function main(){
    if(!found){await delay(50);continue;}
    const row=db.prepare('SELECT state FROM lanes WHERE lane=?').get(lane);
    let state=row?JSON.parse(row.state):null;
-   if(!state||state.status!=='running')state=newGame(db,lane);
+   if(!state||state.status!=='running'){training.refresh();state=newGame(db,lane,league.assign(training.active?{id:training.active.id,network:serialize(training.active.network)}:null));}
    else if(state.seq>=MAX_RESEARCH_ACTIONS)finishLimitedDraw(db,lane,state);
    else if(state.rules!==rulesHash)block(db,lane,state,'rules_version_changed');
    else {
     const slot=lane,current=state,side=actor(current.game);
     const input=policyInput(current.game,side),seed=randomInt(0x100000000);
-    if(modelId!==(training.active?.id??null)){modelId=training.active?.id??null;network=training.active?serialize(training.active.network):null;}
+    const modelId=current.models?.[side]??null,network=league.load(modelId);
     pending.add(slot);
     pool.run({input,seed,network,id:modelId}).then(analysis=>{
      if(stopping)return;

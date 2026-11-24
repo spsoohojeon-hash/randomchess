@@ -13,7 +13,7 @@ export function assess(o:Observation,now:number,previous:{checked:number|null;bl
   if(previous&&(o.blocked>previous.blocked||(previous.notification==='failed'&&previous.issues?.includes('games_blocked'))))issues.push('games_blocked');
  }
  if(o.training?.state==='failed')issues.push('training_failed');
- if(['loading','training','validating'].includes(o.training?.state??'')&&o.training?.updated&&now-o.training.updated>2*3600_000)issues.push('training_stale');
+ if(['loading','training','validating','evaluating'].includes(o.training?.state??'')&&o.training?.updated&&now-o.training.updated>2*3600_000)issues.push('training_stale');
  return {checked:now,state:issues.length?'attention':o.enabled?'healthy':'paused',issues,blocked:o.blocked,heartbeat:o.heartbeat,lastEvent:o.lastEvent};
 }
 const labels:Record<string,string>={runner_offline:'PC 실행기 접속이 10분 이상 끊겼습니다.',no_progress:'1시간 이상 새 대국 행동이 보고되지 않았습니다. 계산 또는 업로드 상태를 확인하세요.',games_blocked:'새로운 대국 오류가 기록됐습니다.',training_failed:'AI 학습 오류가 보고됐습니다.',training_stale:'학습 진행 보고가 2시간 이상 갱신되지 않았습니다.'};

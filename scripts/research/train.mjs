@@ -1,3 +1,4 @@
+import {evaluateArena} from './arena.mjs';
 import {runPython,sparse} from './gpu-runtime.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync,writeFileSync,renameSync,mkdirSync,existsSync,unlinkSync,openSync,closeSync,writeSync} from 'node:fs';
@@ -18,7 +19,7 @@ export function loadDataset(db,limit=12000){
  let completed=0;db.exec('BEGIN');
  try{
   completed=db.prepare("SELECT COUNT(*) n FROM games WHERE status='finished' AND rules=?").get(rulesHash).n;
-  for(const row of db.prepare("SELECT r.payload,g.winner,g.id FROM records r JOIN games g ON g.id=r.game_id WHERE g.status='finished' AND g.rules=? ORDER BY r.rowid").iterate(rulesHash)){
+  for(const row of db.prepare("SELECT r.payload,g.winner,g.id FROM records r JOIN games g ON g.id=r.game_id WHERE g.status='finished' AND g.rules=? AND COALESCE((SELECT json_extract(last.summary,'$.reason') FROM records last WHERE last.game_id=g.id ORDER BY last.seq DESC LIMIT 1),'') NOT LIKE '%600행동 제한%' ORDER BY r.rowid").iterate(rulesHash)){
    const event=unpack(row.payload);if(event.type!=='action'||!event.observation?.actions?.length)continue;
    const group=splitForGame(row.id);ids[group].add(row.id);const n=++seen[group],index=n<=caps[group]?n-1:Math.floor(random()*n);
    if(index>=caps[group])continue;
@@ -35,7 +36,7 @@ export function loadDataset(db,limit=12000){
 export function metrics(network,rows,mean=0){let policy=0,value=0,correct=0;for(const packed of rows){const row=inflate(packed),e=example(row);if(network){const m=loss(network,e);policy+=m.policy;value+=m.value;correct+=m.correct;}else{policy+=Math.log(e.actions.length);value+=(mean-e.value)**2;}}const n=Math.max(1,rows.length);return {policy:policy/n,value:value/n,total:(policy+.5*value)/n,accuracy:correct/n,positions:rows.length};}
 export function eligible(dataset){return dataset.games.train>=20&&dataset.games.validation>=5&&dataset.games.test>=5&&dataset.groups.train.length>=256;}
 export function shouldPromote(candidate,baseline,incumbent){return Number.isFinite(candidate.total)&&candidate.total<baseline.total*.99&&candidate.value<=baseline.value+.03&&(!incumbent||candidate.total<incumbent.total*.995);}
-export async function train(home=process.env.RESEARCH_HOME??defaultHome){
+export async function train(home=process.env.RESEARCH_HOME??defaultHome,{arena=evaluateArena}={}){
  process.umask(0o077);mkdirSync(home,{recursive:true,mode:0o700});mkdirSync(join(home,'models'),{recursive:true,mode:0o700});
  const lock=join(home,'training.lock'),identity=JSON.stringify({pid:process.pid,id:randomUUID()});
  if(existsSync(lock)){const previous=readFileSync(lock,'utf8');let running=true;try{process.kill(JSON.parse(previous).pid,0);}catch(e){if(e.code==='ESRCH')running=false;}if(running)throw Error('training_already_running');if(readFileSync(lock,'utf8')===previous)unlinkSync(lock);}
@@ -89,10 +90,13 @@ export async function train(home=process.env.RESEARCH_HOME??defaultHome){
    report({validationLoss:validation.total,validationValueLoss:validation.value});
   }
   // Test results are reported AFTER model selection and never decide promotion.
-  const chosen=deserialize(best),testMetrics=metrics(chosen,dataset.groups.test),accepted=shouldPromote(bestMetrics,baseline,incumbentMetrics);
-  const model={schema:1,id,rules:rulesHash,created:Date.now(),dataset:dataset.fingerprint,network:best,validation:bestMetrics,test:testMetrics,baseline,incumbent:incumbentMetrics,accepted};
+  const chosen=deserialize(best),testMetrics=metrics(chosen,dataset.groups.test),validationPassed=shouldPromote(bestMetrics,baseline,incumbentMetrics);
+  let arenaResult=null;
+  if(validationPassed){report({state:'evaluating',arenaGames:0,arenaTotal:0});arenaResult=await arena(best,incumbent?serialize(incumbent):null,progress=>report({state:'evaluating',...progress}));}
+  const accepted=validationPassed&&arenaResult?.accepted===true;
+  const model={schema:1,id,rules:rulesHash,created:Date.now(),dataset:dataset.fingerprint,network:best,validation:bestMetrics,test:testMetrics,baseline,incumbent:incumbentMetrics,validationPassed,arena:arenaResult,accepted};
   atomic(join(home,'models',id+'.json'),model);if(accepted)atomic(activePath,model);
-  report({state:accepted?'ready':'rejected',modelId:id,activeModel:accepted?id:active?.rules===rulesHash?active.id:null,validationLoss:bestMetrics.total,baselineLoss:baseline.total,testLoss:testMetrics.total,testValueLoss:testMetrics.value,accepted});return status;
+  report({reason:accepted?'arena_passed':validationPassed?'arena_not_proven_stronger':'validation_gate_failed',state:accepted?'ready':'rejected',modelId:id,activeModel:accepted?id:active?.rules===rulesHash?active.id:null,validationLoss:bestMetrics.total,baselineLoss:baseline.total,testLoss:testMetrics.total,testValueLoss:testMetrics.value,accepted});return status;
  }catch{report({state:'failed',reason:backend==='cuda'?'gpu_training_failed_check_cuda':'training_failed_check_private_storage'});throw Error('training_failed');}finally{for(const path of [gpuData,gpuJob,gpuOut]){try{unlinkSync(path);}catch{}}db?.close();if(existsSync(lock)&&readFileSync(lock,'utf8')===identity)unlinkSync(lock);}
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))train().then(()=>console.log('Private training job finished. See the protected research dashboard.')).catch(()=>{console.error('Private training failed. Check private storage and configuration.');process.exitCode=1;});

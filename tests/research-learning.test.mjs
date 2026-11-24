@@ -44,11 +44,12 @@ test('finished-only dataset, game-level splits, trained model checkpoints and pr
   for(const [id,status,version] of [['exclude-running','running',rulesHash],['exclude-blocked','blocked',rulesHash],['exclude-version','finished','other-version']]){insertGame.run(id,'nothing','burrow',1,status,'w',version);insertRecord.run(id,1,gzipSync(JSON.stringify({type:'action',side:'w',observation:input,action:input.actions[e.target]})),'{}');}
   const dataset=loadDataset(db);assert(eligible(dataset));assert.equal(dataset.completed,30);assert.deepEqual(dataset.games,{train:20,validation:5,test:5});assert.equal(dataset.groups.train.length,320);
   const previousEpochs=process.env.RESEARCH_TRAIN_EPOCHS;process.env.RESEARCH_TRAIN_EPOCHS='20';
-  const status=await train(dir);assert.equal(status.state,'ready',JSON.stringify(status));assert(status.validationLoss<status.baselineLoss);assert(existsSync(join(dir,'training-checkpoint.json')));
+  const denied=await train(dir,{arena:async()=>({accepted:false,score:.5})});assert.equal(denied.state,'rejected');assert(!existsSync(join(dir,'active-model.json')));
+  let arenaCalls=0;const status=await train(dir,{arena:async()=>{arenaCalls++;return {accepted:true,score:.7};}});assert.equal(arenaCalls,1);assert.equal(status.state,'ready',JSON.stringify(status));assert(status.validationLoss<status.baselineLoss);assert(existsSync(join(dir,'training-checkpoint.json')));
   const model=JSON.parse(readFileSync(join(dir,'active-model.json'),'utf8'));assert(model.accepted);assert.equal(model.rules,rulesHash);assert(model.test.positions>0);
   const runtime=new TrainingRuntime(dir,{},rulesHash);runtime.refresh();assert.equal(runtime.active.id,model.id);assert.equal(runtime.choose(input,5).modelId,model.id);
   const old=runtime.active.id;writeFileSync(join(dir,'active-model.json'),JSON.stringify({...model,rules:'old-version'}));runtime.refresh();assert.equal(runtime.active,null);
-  writeFileSync(join(dir,'active-model.json'),JSON.stringify(model));const again=await train(dir);assert.equal(again.state,'rejected');assert.equal(JSON.parse(readFileSync(join(dir,'active-model.json'),'utf8')).id,old);
+  writeFileSync(join(dir,'active-model.json'),JSON.stringify(model));const again=await train(dir,{arena:async()=>{throw Error('validation should reject first');}});assert.equal(again.state,'rejected');assert.equal(JSON.parse(readFileSync(join(dir,'active-model.json'),'utf8')).id,old);
   if(previousEpochs===undefined)delete process.env.RESEARCH_TRAIN_EPOCHS;else process.env.RESEARCH_TRAIN_EPOCHS=previousEpochs;
  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
 });
@@ -56,3 +57,4 @@ test('insufficient data never creates an untrained active model',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'research-empty-')),db=openStore(dir);db.close();
  try{const result=await train(dir);assert.equal(result.state,'waiting');assert.equal(existsSync(join(dir,'active-model.json')),false);}finally{rmSync(dir,{recursive:true,force:true});}
 });
+
