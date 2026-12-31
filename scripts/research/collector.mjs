@@ -1,3 +1,5 @@
+import {balancedPair,League} from './league.mjs';
+import {snapshot} from './snapshot.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync,readFileSync,chmodSync,existsSync,writeFileSync,unlinkSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -7,9 +9,12 @@ import {createHash,randomInt,randomUUID} from 'node:crypto';
 import {gzipSync,gunzipSync} from 'node:zlib';
 import {CARDS,createGame,applyAction} from '../../lib/game.ts';
 import {actor} from '../../lib/practice-ai.ts';
+import {SearchPool} from './search-pool.mjs';
+import {serialize} from '../../lib/research-network.ts';
 import {TrainingRuntime} from './training-runtime.mjs';
 import {policyInput,decide,POLICY_VERSION} from '../../lib/research-policy.ts';
 
+export const MAX_RESEARCH_ACTIONS=600;
 export const defaultHome=join(homedir(),'.randomchess-research');
 export const rulesHash=createHash('sha256').update(['../../lib/game.ts','../../lib/practice-ai.ts','../../lib/research-policy.ts','../../lib/research-network.ts'].map(p=>readFileSync(new URL(p,import.meta.url))).join('\n')).digest('hex');
 export function openStore(directory){
@@ -33,22 +38,32 @@ export function persist(db,lane,state,record){
   db.exec('COMMIT');
  }catch(e){db.exec('ROLLBACK');throw e;}
 }
-export function newGame(db,lane){
- const pool=CARDS.map(c=>c.id),i=randomInt(pool.length),white=pool.splice(i,1)[0],black=pool[randomInt(pool.length)];
+export function newGame(db,lane,models={w:null,b:null}){
+ const [white,black]=balancedPair(db,rulesHash);
  const game=createGame(white,black,'all',true);
- const state={id:randomUUID(),white,black,started:Date.now(),seq:0,status:game.result?'finished':'running',game,rules:rulesHash,policy:POLICY_VERSION};
- persist(db,lane,state,{schema:1,type:'start',gameId:state.id,seq:0,at:Date.now(),rules:rulesHash,policy:POLICY_VERSION,settings:{difficulty:'hard',information:'private',maxActions:null,repeatLimit:null},initialCards:{w:white,b:black},referee:game});
+ const state={models,sampling:"balanced-ordered-pairs-v1",id:randomUUID(),white,black,started:Date.now(),seq:0,status:game.result?'finished':'running',game,rules:rulesHash,policy:POLICY_VERSION};
+ persist(db,lane,state,{schema:1,type:'start',gameId:state.id,seq:0,at:Date.now(),rules:rulesHash,policy:POLICY_VERSION,settings:{models,sampling:state.sampling,difficulty:'hard',information:'private',maxActions:MAX_RESEARCH_ACTIONS,repeatLimit:null,adjudication:"action-limit-v1"},initialCards:{w:white,b:black},referee:game});
  return state;
 }
-// One transaction per action, no move/repetition cut-off. Memory usage does not
-// grow with game length; records stream to SQLite and the private API.
-export function step(db,lane,state,choose=decide){
- const side=actor(state.game),input=policyInput(state.game,side),seed=randomInt(0x100000000);
+// Research-only termination; ordinary matches retain their original rules.
+function limitedDraw(game){
+ const next=structuredClone(game);next.phase="over";next.result={winner:"draw",reason:"자동대국 600행동 제한 무승부"};next.pending=null;next.duel=null;next.drawOffer=null;delete next.extraMove;return next;
+}
+export function finishLimitedDraw(db,lane,state){
+ if(state.game.result||state.seq<MAX_RESEARCH_ACTIONS)return state;
+ const updated={...state,seq:state.seq+1,game:limitedDraw(state.game),status:"finished"};
+ persist(db,lane,updated,{schema:1,type:"adjudication",gameId:state.id,seq:updated.seq,at:Date.now(),reason:"action-limit-v1",referee:updated.game});return updated;
+}
+export function step(db,lane,state,choose=decide,decisionSeed){
+ if(state.seq>=MAX_RESEARCH_ACTIONS)return finishLimitedDraw(db,lane,state);
+ const side=actor(state.game),input=policyInput(state.game,side),seed=decisionSeed??randomInt(0x100000000);
  const before=state.game,analysis=choose(input,seed);
  if(!analysis.action)throw Error('no_policy_action');
- const next=applyAction(before,side,analysis.action);
+ let next=applyAction(before,side,analysis.action);
+ const adjudicated=!next.result&&state.seq+1>=MAX_RESEARCH_ACTIONS;
+ if(adjudicated)next=limitedDraw(next);
  const updated={...state,seq:state.seq+1,game:next,status:next.result?'finished':'running'};
- persist(db,lane,updated,{schema:1,type:'action',gameId:state.id,seq:updated.seq,at:Date.now(),rules:rulesHash,policy:POLICY_VERSION,side,policySeed:seed,observation:input,action:analysis.action,analysis:{...analysis,line:undefined},beliefApproximate:true,referee:next});
+ persist(db,lane,updated,{schema:1,type:'action',gameId:state.id,seq:updated.seq,at:Date.now(),rules:rulesHash,policy:POLICY_VERSION,adjudication:adjudicated?'action-limit-v1':undefined,side,policySeed:seed,observation:input,action:analysis.action,analysis:{...analysis,line:undefined},beliefApproximate:true,referee:next});
  return updated;
 }
 export function block(db,lane,state,code){
@@ -73,35 +88,48 @@ export async function main(){
  }
  try{writeFileSync(lock,identity,{flag:'wx',mode:0o600});}catch(e){db.close();throw e;}
  const training=new TrainingRuntime(home,config,rulesHash);
- const lanes=Math.max(1,Math.min(8,Number(config.lanes)||2));
- let stopping=false,enabled=false,lastHeartbeat=0,lane=0;
+ const lanes=Math.max(1,Math.min(8,Math.floor(Number(config.lanes)||4)));
+ const pool=new SearchPool(lanes),pending=new Set();
+ const league=new League(home,rulesHash);
+ let stopping=false,enabled=false,lastHeartbeat=0,lane=0,syncPromise=null;
  process.on('SIGTERM',()=>{stopping=true;});process.on('SIGINT',()=>{stopping=true;});
  const request=async(path,body)=>{
   const response=await fetch(endpoint+path,{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),headers:{Authorization:'Bearer '+config.token,'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(!response.ok)throw Error('remote_'+response.status);return response.json();
  };
- async function flush(){
-  // Unacknowledged events survive process restarts. No public artifacts/logs.
-  for(const row of db.prepare('SELECT * FROM records WHERE sent=0 ORDER BY rowid LIMIT 100').all()){
-   await request('runner/event',{game:JSON.parse(row.summary),seq:row.seq,payload:Buffer.from(row.payload).toString('base64')});
-   db.prepare('UPDATE records SET sent=1 WHERE game_id=? AND seq=?').run(row.game_id,row.seq);
-  }
+ async function synchronize(){
+  try{
+   const data=snapshot(db,{...training.status(),workers:lanes,busyWorkers:pool.busy});
+   const c=await request('runner/snapshot',data);
+   if(stopping)return;
+   enabled=!!c.enabled;training.manage(c,db);
+  }catch{console.error('Summary sync unavailable. Local games continue; dashboard may be stale.');}
  }
  try{while(!stopping){
   try{
-   if(Date.now()-lastHeartbeat>20000){const c=await request('runner/control',{runner:config.name??'research-collector',training:training.status()});enabled=!!c.enabled;lastHeartbeat=Date.now();training.manage(c,db);}
-   await flush();
-   if(!enabled){await delay(5000);continue;}
-   if(db.prepare('SELECT COUNT(*) n FROM records WHERE sent=0').get().n)continue;
+   if(!syncPromise&&Date.now()-lastHeartbeat>=60000){lastHeartbeat=Date.now();syncPromise=synchronize().finally(()=>{syncPromise=null;});}
+   if(!enabled){await delay(1000);continue;}
+   let found=false;for(let i=0;i<lanes;i++){lane=(lane+1)%lanes;if(!pending.has(lane)){found=true;break;}}
+   if(!found){await delay(50);continue;}
    const row=db.prepare('SELECT state FROM lanes WHERE lane=?').get(lane);
    let state=row?JSON.parse(row.state):null;
-   if(!state||state.status!=='running')state=newGame(db,lane);
+   if(!state||state.status!=='running'){training.refresh();state=newGame(db,lane,league.assign(training.active?{id:training.active.id,network:serialize(training.active.network)}:null));}
+   else if(state.seq>=MAX_RESEARCH_ACTIONS)finishLimitedDraw(db,lane,state);
    else if(state.rules!==rulesHash)block(db,lane,state,'rules_version_changed');
-   else {try{step(db,lane,state,(input,seed)=>training.choose(input,seed));}catch(e){
-    // Stop and label an invalid policy game; never invent a move/result.
-    if(e.message==='record_too_large')throw e;
-    block(db,lane,state,'policy_or_rules_error: '+String(e.message??'unknown').slice(0,180));
-   }}
+   else {
+    const slot=lane,current=state,side=actor(current.game);
+    const input=policyInput(current.game,side),seed=randomInt(0x100000000);
+    const modelId=current.models?.[side]??null,network=league.load(modelId);
+    pending.add(slot);
+    pool.run({input,seed,network,id:modelId}).then(analysis=>{
+     if(stopping)return;
+     // The main thread alone validates and commits one decision per lane.
+     step(db,slot,current,()=>analysis,seed);
+    }).catch(()=>{
+     if(stopping)return;
+     try{block(db,slot,current,'parallel_search_or_commit_failed');}catch{enabled=false;}
+    }).finally(()=>pending.delete(slot));
+   }
    lane=(lane+1)%lanes;
   }catch{
    // Keep credentials, cards, outcomes and stack traces out of service logs.
@@ -109,8 +137,9 @@ export async function main(){
    enabled=false;lastHeartbeat=0;await delay(30000);
   }
  }
- await flush();
- }finally{training.stop();db.close();if(existsSync(lock)&&readFileSync(lock,'utf8')===identity)unlinkSync(lock);}
+ if(syncPromise)await syncPromise;
+ }finally{stopping=true;if(syncPromise)await syncPromise;await pool.stop();training.stop();db.close();if(existsSync(lock)&&readFileSync(lock,'utf8')===identity)unlinkSync(lock);}
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))main().catch(()=>{console.error('Collector could not start. Run research:setup and check private storage permissions.');process.exitCode=1;});
 export const unpack=payload=>JSON.parse(gunzipSync(payload).toString());
+
