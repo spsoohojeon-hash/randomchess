@@ -1,0 +1,21 @@
+name: Windows launcher
+on:
+  push:
+    branches: [codex/windows-research-dashboard]
+    paths: ['desktop/**', '.github/workflows/desktop-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows executable
+        shell: powershell
+        run: .\desktop\build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RandomChess-Windows
+          path: desktop/RandomChess.exe
+          if-no-files-found: error
